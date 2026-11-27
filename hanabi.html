@@ -1,0 +1,1033 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
+<title>花火</title>
+<style>
+  html, body {
+    margin: 0; padding: 0;
+    width: 100%; height: 100%; height: 100dvh;
+    background: #000;
+    overflow: hidden;
+    touch-action: none;
+    overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  canvas {
+    display: block;
+    position: fixed;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+  }
+  #bg  { z-index: 0; }
+  #sky { z-index: 1; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="sky"></canvas>
+
+<script>
+window.addEventListener('DOMContentLoaded', () => {
+  "use strict";
+
+  const bg  = document.getElementById('bg');
+  let   cv  = document.getElementById('sky');
+  if (!bg || !cv) return;
+  const bgx = bg.getContext('2d');
+  let   cx  = null;   // WebGLが使えないときだけ2D描画に使う
+
+  // ブルーム（光のにじみ）用の縮小バッファ
+  const g1 = document.createElement('canvas'), g1x = g1.getContext('2d');
+  const g2 = document.createElement('canvas'), g2x = g2.getContext('2d');
+
+  const STEP  = 1 / 60;          // 物理は固定60Hz（120Hz端末でも尾の長さが同じ）
+  const NB    = 8;               // 尾の濃さの段階数（描画をまとめて高速化）
+  const MAX_P = 4200;
+  const HL_MAX = 22;
+  const GA = Math.PI * (3 - Math.sqrt(5));
+  const WIND = 7;                // 煙と火の粉がゆっくり流れる風
+
+  let W, H, DPR, BASE, U, LW, HR;
+
+  // ---------------------------------------------------------------
+  // 色（実際の花火の炎色に寄せた RGB）
+  // ---------------------------------------------------------------
+  const PAL_DEF = [
+    { k: 'gold',   rgb: [255, 186, 105], head: [255, 238, 205], w: 1.0 },
+    { k: 'kamuro', rgb: [255, 160,  70], head: [255, 222, 165], w: 0.9 },
+    { k: 'red',    rgb: [255,  52,  64], head: [255, 196, 196], w: 1.1 },
+    { k: 'blue',   rgb: [105, 135, 255], head: [225, 232, 255], w: 1.1 },
+    { k: 'green',  rgb: [ 70, 255, 120], head: [215, 255, 225], w: 1.05 },
+    { k: 'silver', rgb: [220, 228, 255], head: [255, 255, 255], w: 1.0 },
+    { k: 'orange', rgb: [255, 115,  40], head: [255, 215, 165], w: 1.05 },
+    { k: 'purple', rgb: [185,  95, 255], head: [238, 214, 255], w: 1.1 },
+    { k: 'pink',   rgb: [255, 105, 185], head: [255, 220, 240], w: 1.1 },
+    { k: 'rocket', rgb: [255, 165,  85], head: [255, 222, 175], w: 1.2 },
+  ];
+  const C = {};
+
+  function makeSprite(rgb, head){
+    const c = document.createElement('canvas'); c.width = c.height = 64;
+    const g = c.getContext('2d');
+    const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    gr.addColorStop(0.00, 'rgba(255,255,255,1)');
+    gr.addColorStop(0.07, `rgba(${head},1)`);
+    gr.addColorStop(0.18, `rgba(${rgb},0.55)`);
+    gr.addColorStop(0.45, `rgba(${rgb},0.10)`);
+    gr.addColorStop(1.00, `rgba(${rgb},0)`);
+    g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+    return c;
+  }
+
+  // ふんわり不定形の煙
+  function makeSmoke(rgb){
+    const c = document.createElement('canvas'); c.width = c.height = 128;
+    const g = c.getContext('2d');
+    const col = rgb.map(v => Math.round(v * 0.55 + 105));
+    for (let i = 0; i < 7; i++){
+      const a = Math.random() * Math.PI * 2, d = Math.random() * 26;
+      const px = 64 + Math.cos(a) * d, py = 64 + Math.sin(a) * d * 0.7;
+      const r = 26 + Math.random() * 22;
+      const gr = g.createRadialGradient(px, py, 0, px, py, r);
+      gr.addColorStop(0, `rgba(${col},0.32)`);
+      gr.addColorStop(0.6, `rgba(${col},0.10)`);
+      gr.addColorStop(1, `rgba(${col},0)`);
+      g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+    }
+    return c;
+  }
+
+  const pal = PAL_DEF.map((d, i) => {
+    C[d.k] = i;
+    return { css: `rgb(${d.rgb})`, rgb: d.rgb, w: d.w,
+             sprite: makeSprite(d.rgb, d.head), smoke: makeSmoke(d.rgb) };
+  });
+  const smokeGray = makeSmoke([90, 90, 100]);
+
+  // 夜空の照り返し用スプライト（毎フレーム グラデーションを作らない）
+  function makeGlow(rgb){
+    const c = document.createElement('canvas'); c.width = c.height = 128;
+    const g = c.getContext('2d');
+    const gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+    gr.addColorStop(0, `rgba(${rgb},1)`);
+    gr.addColorStop(0.4, `rgba(${rgb},0.3)`);
+    gr.addColorStop(1, `rgba(${rgb},0)`);
+    g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+    return c;
+  }
+  pal.forEach(p => { p.glow = makeGlow(p.rgb); });
+
+  // 煙と空の明かりはぼやけたものなので、1/4解像度で描いて拡大（見た目は同じで描画量が1/16）
+  const at = document.createElement('canvas'), atx = at.getContext('2d');
+
+  // ===============================================================
+  // WebGL描画（GPUで描くので大量に打ち上げても重くならない）
+  // 見た目は2D版と同じ：加算合成・同じスプライト・同じ尾・同じブルーム
+  // ===============================================================
+  let gl = null, glLost = false;
+  const LQ = 16383;                       // 1回の描画で送る四角形の最大数
+  const VB = 20;                          // 頂点1つ20バイト
+  const lineAB = new ArrayBuffer(LQ * 4 * VB);
+  const lineF = new Float32Array(lineAB), lineU8 = new Uint8Array(lineAB);
+  const sprF = new Float32Array(LQ * 4 * 5);
+  let lineN = 0, sprN = 0;
+  let P = {}, BUF = {}, T = {}, atlasTex = null;
+
+  // スプライトを1枚のテクスチャにまとめる
+  const AW = (pal.length + 1) * 132 + 4, AH = 340;
+  const atlas = document.createElement('canvas');
+  atlas.width = AW; atlas.height = AH;
+  (() => {
+    const a = atlas.getContext('2d');
+    const uv = (x, y, s) => [x / AW, y / AH, (x + s) / AW, (y + s) / AH];
+    pal.forEach((p, i) => {
+      a.drawImage(p.sprite, 2 + i * 68, 2);  p.uvHead  = uv(2 + i * 68, 2, 64);
+      a.drawImage(p.glow,   2 + i * 132, 70); p.uvGlow  = uv(2 + i * 132, 70, 128);
+      a.drawImage(p.smoke,  2 + i * 132, 204); p.uvSmoke = uv(2 + i * 132, 204, 128);
+    });
+    a.drawImage(smokeGray, 2 + pal.length * 132, 204);
+    atlas.uvGray = uv(2 + pal.length * 132, 204, 128);
+  })();
+
+  const VS_LINE = `
+    attribute vec2 aPos; attribute vec2 aE; attribute vec4 aCol;
+    uniform vec2 uRes; varying vec2 vE; varying vec4 vCol;
+    void main(){ vE = aE; vCol = aCol;
+      gl_Position = vec4(aPos.x / uRes.x * 2.0 - 1.0, 1.0 - aPos.y / uRes.y * 2.0, 0.0, 1.0); }`;
+  const FS_LINE = `
+    precision mediump float; varying vec2 vE; varying vec4 vCol;
+    void main(){ float c = clamp(vE.y + 0.5 - abs(vE.x), 0.0, 1.0); gl_FragColor = vCol * c; }`;
+  const VS_SPR = `
+    attribute vec2 aPos; attribute vec2 aUV; attribute float aA;
+    uniform vec2 uRes; varying vec2 vUV; varying float vA;
+    void main(){ vUV = aUV; vA = aA;
+      gl_Position = vec4(aPos.x / uRes.x * 2.0 - 1.0, 1.0 - aPos.y / uRes.y * 2.0, 0.0, 1.0); }`;
+  const FS_SPR = `
+    precision mediump float; uniform sampler2D uTex; varying vec2 vUV; varying float vA;
+    void main(){ gl_FragColor = texture2D(uTex, vUV) * vA; }`;
+  const VS_QUAD = `
+    attribute vec2 aPos; varying vec2 vUV;
+    void main(){ vUV = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+  const FS_DOWN = `
+    precision mediump float; uniform sampler2D uTex; uniform vec2 uOff; varying vec2 vUV;
+    void main(){
+      gl_FragColor = 0.25 * (texture2D(uTex, vUV + vec2(-uOff.x, -uOff.y)) + texture2D(uTex, vUV + vec2(uOff.x, -uOff.y))
+                           + texture2D(uTex, vUV + vec2(-uOff.x,  uOff.y)) + texture2D(uTex, vUV + vec2(uOff.x,  uOff.y))); }`;
+  const FS_COPY = `
+    precision mediump float; uniform sampler2D uTex; uniform float uA; varying vec2 vUV;
+    void main(){ gl_FragColor = texture2D(uTex, vUV) * uA; }`;
+
+  function mkProg(vs, fs, attrs){
+    const mk = (type, src) => {
+      const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+      return sh;
+    };
+    const p = gl.createProgram();
+    gl.attachShader(p, mk(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs));
+    attrs.forEach((a, i) => gl.bindAttribLocation(p, i, a));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = {};
+    ['uRes', 'uTex', 'uOff', 'uA'].forEach(n => { u[n] = gl.getUniformLocation(p, n); });
+    return { p, u };
+  }
+
+  function mkTarget(w, h){
+    w = Math.max(1, w | 0); h = Math.max(1, h | 0);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { tex, fb, w, h };
+  }
+
+  function initGL(){
+    P.line = mkProg(VS_LINE, FS_LINE, ['aPos', 'aE', 'aCol']);
+    P.spr  = mkProg(VS_SPR,  FS_SPR,  ['aPos', 'aUV', 'aA']);
+    P.down = mkProg(VS_QUAD, FS_DOWN, ['aPos']);
+    P.copy = mkProg(VS_QUAD, FS_COPY, ['aPos']);
+
+    const idx = new Uint16Array(LQ * 6);
+    for (let q = 0; q < LQ; q++){
+      const b = q * 4, o = q * 6;
+      idx[o] = b; idx[o + 1] = b + 1; idx[o + 2] = b + 2;
+      idx[o + 3] = b + 2; idx[o + 4] = b + 1; idx[o + 5] = b + 3;
+    }
+    BUF.idx = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, BUF.idx);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    BUF.line = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, BUF.line);
+    gl.bufferData(gl.ARRAY_BUFFER, lineAB.byteLength, gl.DYNAMIC_DRAW);
+    BUF.spr = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, BUF.spr);
+    gl.bufferData(gl.ARRAY_BUFFER, sprF.byteLength, gl.DYNAMIC_DRAW);
+    BUF.quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, BUF.quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+    atlasTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    T = {};
+  }
+
+  function resizeGL(){
+    if (!gl || glLost) return;
+    ['scene', 'd1', 'g1', 'g2'].forEach(k => {
+      if (T[k]){ gl.deleteTexture(T[k].tex); gl.deleteFramebuffer(T[k].fb); }
+    });
+    T.scene = mkTarget(cv.width, cv.height);
+    T.d1 = mkTarget(Math.ceil(cv.width / 4), Math.ceil(cv.height / 4));
+    T.g1 = mkTarget(Math.round(W / 4), Math.round(H / 4));
+    T.g2 = mkTarget(Math.round(W / 12), Math.round(H / 12));
+  }
+
+  function attribs(layout){
+    // layout: [ [size, type, normalized, offset], ... ]
+    for (let i = 0; i < 3; i++){
+      if (i < layout.length){
+        const l = layout[i];
+        gl.enableVertexAttribArray(i);
+        gl.vertexAttribPointer(i, l[0], l[1], l[2], l[4] !== undefined ? l[4] : VB, l[3]);
+      } else gl.disableVertexAttribArray(i);
+    }
+  }
+
+  function flushLines(){
+    if (!lineN) return;
+    gl.useProgram(P.line.p);
+    gl.uniform2f(P.line.u.uRes, W, H);
+    gl.bindBuffer(gl.ARRAY_BUFFER, BUF.line);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(lineAB, 0, lineN * 4 * VB));
+    attribs([[2, gl.FLOAT, false, 0], [2, gl.FLOAT, false, 8], [4, gl.UNSIGNED_BYTE, true, 16]]);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, BUF.idx);
+    gl.drawElements(gl.TRIANGLES, lineN * 6, gl.UNSIGNED_SHORT, 0);
+    lineN = 0;
+  }
+
+  function flushSprites(){
+    if (!sprN) return;
+    gl.useProgram(P.spr.p);
+    gl.uniform2f(P.spr.u.uRes, W, H);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    gl.uniform1i(P.spr.u.uTex, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, BUF.spr);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, sprF.subarray(0, sprN * 20));
+    attribs([[2, gl.FLOAT, false, 0], [2, gl.FLOAT, false, 8], [1, gl.FLOAT, false, 16]]);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, BUF.idx);
+    gl.drawElements(gl.TRIANGLES, sprN * 6, gl.UNSIGNED_SHORT, 0);
+    sprN = 0;
+  }
+
+  // 四角いスプライトを1枚追加
+  function spr(uv, x, y, w, h, a){
+    if (sprN >= LQ) flushSprites();
+    const f = sprF, o = sprN * 20, x1 = x + w, y1 = y + h;
+    f[o]      = x;  f[o + 1]  = y;  f[o + 2]  = uv[0]; f[o + 3]  = uv[1]; f[o + 4]  = a;
+    f[o + 5]  = x;  f[o + 6]  = y1; f[o + 7]  = uv[0]; f[o + 8]  = uv[3]; f[o + 9]  = a;
+    f[o + 10] = x1; f[o + 11] = y;  f[o + 12] = uv[2]; f[o + 13] = uv[1]; f[o + 14] = a;
+    f[o + 15] = x1; f[o + 16] = y1; f[o + 17] = uv[2]; f[o + 18] = uv[3]; f[o + 19] = a;
+    sprN++;
+  }
+
+  // 尾の1区間（なめらかに縁をぼかした線）
+  function seg(ax, ay, aa, bx, by, ba, rgb, hwD, ext){
+    const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    if (l2 < 1e-6) return;
+    if (lineN >= LQ) flushLines();
+    const il = ext / Math.sqrt(l2), nx = -dy * il, ny = dx * il, e = hwD + 1;
+    const f = lineF, u = lineU8, v = lineN * 4, o = v * 5;
+    f[o]      = ax + nx; f[o + 1]  = ay + ny; f[o + 2]  =  e; f[o + 3]  = hwD;
+    f[o + 5]  = ax - nx; f[o + 6]  = ay - ny; f[o + 7]  = -e; f[o + 8]  = hwD;
+    f[o + 10] = bx + nx; f[o + 11] = by + ny; f[o + 12] =  e; f[o + 13] = hwD;
+    f[o + 15] = bx - nx; f[o + 16] = by - ny; f[o + 17] = -e; f[o + 18] = hwD;
+    if (aa > 1) aa = 1; if (ba > 1) ba = 1;
+    const r = rgb[0], g = rgb[1], b = rgb[2];
+    let k = v * VB + 16;
+    u[k] = r * aa; u[k + 1] = g * aa; u[k + 2] = b * aa; u[k + 3] = aa * 255; k += VB;
+    u[k] = r * aa; u[k + 1] = g * aa; u[k + 2] = b * aa; u[k + 3] = aa * 255; k += VB;
+    u[k] = r * ba; u[k + 1] = g * ba; u[k + 2] = b * ba; u[k + 3] = ba * 255; k += VB;
+    u[k] = r * ba; u[k + 1] = g * ba; u[k + 2] = b * ba; u[k + 3] = ba * 255;
+    lineN++;
+  }
+
+  function quadPass(prog, srcTex, dst, setU){
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst ? dst.fb : null);
+    gl.viewport(0, 0, dst ? dst.w : cv.width, dst ? dst.h : cv.height);
+    gl.useProgram(prog.p);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, srcTex);
+    gl.uniform1i(prog.u.uTex, 0);
+    setU(prog.u);
+    gl.bindBuffer(gl.ARRAY_BUFFER, BUF.quad);
+    attribs([[2, gl.FLOAT, false, 0, 8]]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  function down(src, dst){
+    const k = src.w / dst.w;
+    quadPass(P.down, src.tex, dst, u => gl.uniform2f(u.uOff, (k / 4) / src.w, (k / 4) / src.h));
+  }
+
+  try {
+    const glc = document.createElement('canvas');
+    gl = glc.getContext('webgl', {
+      alpha: true, premultipliedAlpha: true, antialias: false, depth: false,
+      stencil: false, preserveDrawingBuffer: false, powerPreference: 'high-performance'
+    });
+    if (gl){
+      initGL();
+      glc.id = 'sky';
+      cv.replaceWith(glc);
+      cv = glc;
+      cv.addEventListener('webglcontextlost', e => { e.preventDefault(); glLost = true; });
+      cv.addEventListener('webglcontextrestored', () => {
+        try { initGL(); glLost = false; resizeGL(); } catch (err) { glLost = true; }
+      });
+    }
+  } catch (err) {
+    gl = null;
+  }
+  if (!gl) cx = cv.getContext('2d');
+
+
+  // ---------------------------------------------------------------
+  // リサイズ
+  // ---------------------------------------------------------------
+  function drawBg(){
+    const gr = bgx.createLinearGradient(0, 0, 0, bg.height);
+    gr.addColorStop(0, '#000000');
+    gr.addColorStop(0.55, '#020308');
+    gr.addColorStop(1, '#07080e');
+    bgx.fillStyle = gr;
+    bgx.fillRect(0, 0, bg.width, bg.height);
+  }
+
+  function resize(){
+    W = window.innerWidth || 390;
+    H = window.innerHeight || 844;
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    BASE = Math.min(W, H * 0.62);
+    U = BASE / 390;
+    LW = Math.max(0.8, Math.min(1.4, U));
+    HR = 4.6 * Math.max(0.85, Math.min(1.35, U));
+    [bg, cv].forEach(c => {
+      c.width = Math.round(W * DPR);
+      c.height = Math.round(H * DPR);
+    });
+    g1.width = Math.max(1, Math.round(W / 4));  g1.height = Math.max(1, Math.round(H / 4));
+    g2.width = Math.max(1, Math.round(W / 12)); g2.height = Math.max(1, Math.round(H / 12));
+    at.width = Math.max(1, Math.round(W / 4));  at.height = Math.max(1, Math.round(H / 4));
+    drawBg();
+    resizeGL();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------------------------------------------------------------
+  // パーティクル
+  // ---------------------------------------------------------------
+  const parts = [], pool = [];
+  for (let i = 0; i < MAX_P; i++) pool.push({ hist: new Float32Array(HL_MAX * 2) });
+  let sparkCount = 0, sparkCap = 900;
+  const lights = [], puffs = [], tasks = [];
+  let simTime = 0, stepCount = 0;
+
+  function pushHist(p){
+    if (p.hl <= 0) return;
+    p.hist[p.hi * 2] = p.x;
+    p.hist[p.hi * 2 + 1] = p.y;
+    p.hi = (p.hi + 1) % p.hl;
+    if (p.hn < p.hl) p.hn++;
+  }
+
+  function spawn(o){
+    if (parts.length >= MAX_P) return null;
+    const p = pool.pop() || { hist: new Float32Array(HL_MAX * 2) };
+    p.x = o.x; p.y = o.y; p.vx = o.vx; p.vy = o.vy;
+    p.damp = Math.exp(-(o.k || 0) * STEP);
+    p.g = (o.g !== undefined ? o.g : 40) * U;
+    p.age = 0; p.life = o.life;
+    p.c = o.c; p.c2 = o.c2 !== undefined ? o.c2 : -1; p.tc = o.tc !== undefined ? o.tc : 99;
+    p.size = o.size || 1;
+    p.hl = Math.min(HL_MAX, o.hl || 0); p.hi = 0; p.hn = 0;
+    p.si = o.si || 2;  // 尾を記録する間隔（ステップ数）
+    p.glit = !!o.glit; p.shed = o.shed || 0; p.sc = o.sc !== undefined ? o.sc : o.c;
+    p.fs = o.fs !== undefined ? o.fs : 0.78;
+    p.tb = o.tb !== undefined ? o.tb : 1;
+    p.hb = o.hb !== undefined ? o.hb : 1;
+    p.onEnd = o.onEnd || null;
+    p.isSpark = !!o.isSpark;
+    if (p.isSpark) sparkCount++;
+    p.a = 0; p.ha = 0;
+    pushHist(p);
+    parts.push(p);
+    return p;
+  }
+
+  function spark(p){
+    spawn({
+      x: p.x, y: p.y,
+      vx: p.vx * 0.12 + (Math.random() - 0.5) * 22 * U,
+      vy: p.vy * 0.12 + Math.random() * 12 * U,
+      k: 3.2, g: 55, life: 0.25 + Math.random() * 0.55,
+      c: p.sc, size: 0.42, hl: 0, hb: 0.75, glit: true, fs: 0.4, isSpark: true
+    });
+  }
+
+  // 球状に星を配置（投影すると外周が濃くなり、本物の割物らしい見え方になる）
+  function sphere(x, y, n, R, o){
+    const rot = Math.random() * Math.PI * 2;
+    const k = o.k, v0 = R * k;
+    const cs = Array.isArray(o.c) ? o.c : [o.c];
+    for (let i = 0; i < n; i++){
+      const phi = Math.acos(1 - 2 * (i + 0.5) / n);
+      const th  = GA * i + rot;
+      const sp  = v0 * (1 + (Math.random() - 0.5) * (o.jit || 0.07));
+      const sx  = Math.sin(phi);
+      spawn({
+        x, y,
+        vx: sx * Math.cos(th) * sp,
+        vy: sx * Math.sin(th) * sp,
+        k, g: o.g,
+        life: o.life * (1 + (Math.random() - 0.5) * (o.lj || 0.12)),
+        c: cs[(Math.random() * cs.length) | 0],
+        c2: o.c2, tc: o.tc, size: o.size, hl: o.hl, si: o.si,
+        glit: o.glit, shed: o.shed, sc: o.sc,
+        fs: o.fs, tb: o.tb, hb: o.hb
+      });
+    }
+  }
+
+  function addLight(x, y, c, I, life, R){
+    lights.push({ x, y, c, I, life, R, age: 0, cur: 0, invR2: 1 / (R * R * 2.2) });
+  }
+
+  function addSmoke(x, y, R, n){
+    for (let i = 0; i < n; i++){
+      puffs.push({
+        x: x + (Math.random() - 0.5) * R * 1.1,
+        y: y + R * 0.25 + Math.random() * R * 0.6,
+        r: R * (0.35 + Math.random() * 0.3),
+        gr: R * 0.035,
+        age: -Math.random() * 0.6,
+        life: 9 + Math.random() * 5,
+        d: 0.6 + Math.random() * 0.4
+      });
+    }
+    while (puffs.length > 90) puffs.shift();
+  }
+
+  function later(dt, fn){ tasks.push({ t: simTime + dt, fn }); }
+
+  // ---------------------------------------------------------------
+  // 打ち上げ
+  // ---------------------------------------------------------------
+  function launchShell(x, targetY, preset, s = 1){
+    const startY = H + 10;
+    const dist = Math.max(100, startY - targetY);
+    const g = 700;
+    const T = Math.sqrt(2 * dist / (g * U));
+    spawn({
+      x, y: startY,
+      vx: (W * 0.5 - x) * 0.04 + (Math.random() - 0.5) * 8 * U,
+      vy: -g * U * T,
+      k: 0, g, life: T,
+      c: C.rocket, size: 0.85, hl: 7, tb: 0.55, hb: 0.75,
+      shed: 0.55, sc: C.kamuro, fs: 2,
+      onEnd: (px, py) => burst(px, py, preset, s)
+    });
+  }
+
+  // ---------------------------------------------------------------
+  // 花火の種類
+  // 0: 錦冠菊（金の垂れ柳）  1: 緑芯 金菊   2: 八重芯 紅青
+  // 3: 千輪菊               4: 金菊       5: 牡丹（桃→紫 変色）
+  // ---------------------------------------------------------------
+  function burst(x, y, preset, s){
+    const R = BASE * 0.50 * s;
+    const cnt = v => Math.round(v * (0.65 + 0.35 * s));
+
+    if (preset === 0){
+      sphere(x, y, cnt(190), R * 1.05, {
+        k: 1.15, g: 72, life: 3.6, lj: 0.18, c: C.kamuro,
+        size: 0.8, hl: 20, si: 3, tb: 1.0, hb: 0.6, glit: true,
+        shed: 0.045, sc: C.kamuro, fs: 0.55, jit: 0.08
+      });
+      addLight(x, y, C.kamuro, 1.1 * s, 3.2, R);
+      addSmoke(x, y, R, 5);
+      return;
+    }
+
+    if (preset === 1){
+      sphere(x, y, cnt(75), R * 0.48, {
+        k: 2.2, g: 22, life: 1.8, c: C.green, size: 1.1, hl: 9, fs: 0.72
+      });
+      sphere(x, y, cnt(160), R, {
+        k: 1.5, g: 58, life: 2.9, c: C.gold, size: 0.85, hl: 18, si: 3,
+        glit: true, shed: 0.02, sc: C.gold, fs: 0.6
+      });
+      addLight(x, y, C.green, 1.0 * s, 2.4, R);
+      addSmoke(x, y, R, 4);
+      return;
+    }
+
+    if (preset === 2){
+      sphere(x, y, cnt(85), R * 0.47, {
+        k: 2.1, g: 22, life: 1.7, c: [C.orange, C.gold], size: 1.0, hl: 9, fs: 0.7
+      });
+      sphere(x, y, cnt(175), R, {
+        k: 1.85, g: 36, life: 2.4, c: [C.red, C.red, C.blue], size: 1.15, hl: 11, fs: 0.72
+      });
+      sphere(x, y, cnt(45), R * 1.1, {
+        k: 1.85, g: 36, life: 2.0, c: [C.green, C.silver], size: 0.8, hl: 11, fs: 0.65
+      });
+      addLight(x, y, C.red, 1.1 * s, 2.2, R);
+      addSmoke(x, y, R, 4);
+      return;
+    }
+
+    if (preset === 3){
+      const n = Math.round(10 + 4 * s);
+      const cols = [C.gold, C.gold, C.gold, C.orange, C.silver, C.gold];
+      for (let i = 0; i < n; i++){
+        const a = i / n * Math.PI * 2 + Math.random() * 0.4;
+        const r = BASE * (0.16 + Math.random() * 0.16) * s;
+        const v0 = r * 2.5;
+        const col = cols[(Math.random() * cols.length) | 0];
+        spawn({
+          x, y, vx: Math.cos(a) * v0, vy: Math.sin(a) * v0 * 0.92,
+          k: 2.5, g: 18, life: 0.5 + Math.random() * 0.4,
+          c: C.silver, size: 0.5, hl: 4, tb: 0.35, hb: 0.7,
+          glit: true, shed: 0.18, sc: C.silver, fs: 2,
+          onEnd: (px, py) => {
+            sphere(px, py, 36, BASE * 0.11 * s, {
+              k: 2.2, g: 30, life: 1.4, c: col, size: 0.75, hl: 9,
+              glit: true, fs: 0.55
+            });
+            addLight(px, py, col, 0.35, 1.2, BASE * 0.12 * s);
+          }
+        });
+      }
+      addLight(x, y, C.silver, 0.6 * s, 0.8, R * 0.6);
+      addSmoke(x, y, R, 4);
+      return;
+    }
+
+    if (preset === 4){
+      sphere(x, y, cnt(40), R * 0.32, {
+        k: 2.3, g: 20, life: 1.3, c: C.silver, size: 0.9, hl: 7, fs: 0.6
+      });
+      sphere(x, y, cnt(210), R * 0.95, {
+        k: 1.6, g: 48, life: 2.4, c: C.gold, size: 0.85, hl: 16, si: 3,
+        glit: true, shed: 0.012, sc: C.gold, fs: 0.58
+      });
+      addLight(x, y, C.gold, 1.0 * s, 2.0, R);
+      addSmoke(x, y, R, 4);
+      return;
+    }
+
+    if (preset === 5){
+      sphere(x, y, cnt(60), R * 0.42, {
+        k: 2.2, g: 22, life: 1.6, c: C.silver, size: 1.0, hl: 8, fs: 0.65
+      });
+      sphere(x, y, cnt(160), R, {
+        k: 1.85, g: 34, life: 2.4, c: C.pink, c2: C.purple, tc: 1.0,
+        size: 1.15, hl: 11, fs: 0.72
+      });
+      addLight(x, y, C.pink, 1.0 * s, 2.2, R);
+      addSmoke(x, y, R, 4);
+      return;
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // プログラム（30秒ループ）
+  // ---------------------------------------------------------------
+  const shell = (fx, fy, p, s) =>
+    launchShell(W * fx + (Math.random() - 0.5) * W * 0.03, H * fy, p, s);
+
+  const timeline = [
+    [0.3,  () => shell(0.50, 0.40, 2, 1.15)],
+    [2.9,  () => { shell(0.28, 0.46, 1, 0.8); shell(0.72, 0.46, 5, 0.8); }],
+    [5.0,  () => shell(0.50, 0.42, 3, 1.0)],
+    [6.8,  () => { shell(0.50, 0.47, 4, 0.85); later(0.35, () => shell(0.50, 0.33, 4, 0.72)); }],
+    [9.0,  () => shell(0.50, 0.38, 0, 1.2)],
+    [11.6, () => { shell(0.30, 0.42, 2, 0.9); later(0.25, () => shell(0.70, 0.40, 1, 0.9)); }],
+    [13.8, () => [0.15, 0.33, 0.5, 0.67, 0.85].forEach((px, i) =>
+              later(i * 0.12, () => shell(px, 0.45 - (i % 2) * 0.05, 4, 0.6)))],
+    [15.8, () => shell(0.50, 0.40, 5, 1.1)],
+    [17.6, () => { shell(0.25, 0.43, 3, 0.85); shell(0.75, 0.43, 3, 0.85); }],
+    [19.6, () => { shell(0.22, 0.43, 2, 0.85); shell(0.50, 0.36, 0, 1.05); shell(0.78, 0.43, 1, 0.85); }],
+  ];
+
+  let showStart = 0, tp = 0, nextRapid = 0;
+
+  function program(){
+    const e = simTime - showStart;
+    while (tp < timeline.length && e >= timeline[tp][0]){ timeline[tp][1](); tp++; }
+
+    if (e >= 22.0 && e < 27.0){
+      // スターマイン
+      if (e >= nextRapid){
+        const list = [1, 2, 4, 4, 5, 3];
+        const p = list[(Math.random() * list.length) | 0];
+        launchShell(W * (0.12 + Math.random() * 0.76), H * (0.35 + Math.random() * 0.15),
+                    p, 0.55 + Math.random() * 0.3);
+        nextRapid = e + 0.14 + Math.random() * 0.12;
+      }
+    } else if (e >= 27.0 && e < 29.5){
+      // フィナーレ：錦冠菊の連発
+      if (e >= nextRapid){
+        launchShell(W * (0.1 + Math.random() * 0.8), H * (0.32 + Math.random() * 0.13),
+                    0, 0.85 + Math.random() * 0.35);
+        nextRapid = e + 0.2 + Math.random() * 0.12;
+      }
+    } else if (e >= 33.5){
+      showStart = simTime; tp = 0; nextRapid = 0;
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // 物理更新
+  // ---------------------------------------------------------------
+  function step(){
+    simTime += STEP;
+    stepCount++;
+    program();
+
+    for (let i = tasks.length - 1; i >= 0; i--){
+      if (simTime >= tasks[i].t){ const f = tasks[i].fn; tasks.splice(i, 1); f(); }
+    }
+
+    const wind = WIND * U * STEP * 0.4;
+
+    for (let i = parts.length - 1; i >= 0; i--){
+      const p = parts[i];
+      p.age += STEP;
+      if (p.age >= p.life){
+        parts[i] = parts[parts.length - 1];
+        parts.pop();
+        if (p.isSpark) sparkCount--;
+        if (p.onEnd) p.onEnd(p.x, p.y);
+        pool.push(p);
+        continue;
+      }
+      p.vx *= p.damp; p.vy *= p.damp;
+      p.vy += p.g * STEP;
+      p.x += p.vx * STEP + wind;
+      p.y += p.vy * STEP;
+      if (p.c2 >= 0 && p.age >= p.tc){ p.c = p.c2; p.c2 = -1; }
+      if (stepCount % p.si === 0) pushHist(p);
+      if (p.shed && sparkCount < sparkCap && Math.random() < p.shed) spark(p);
+    }
+
+    for (let i = lights.length - 1; i >= 0; i--){
+      const L = lights[i];
+      L.age += STEP;
+      if (L.age > L.life){ lights.splice(i, 1); continue; }
+      L.cur = L.I * (0.9 * Math.exp(-L.age / 0.09) + 0.3 * (1 - L.age / L.life));
+    }
+
+    for (let i = puffs.length - 1; i >= 0; i--){
+      const s = puffs[i];
+      s.age += STEP;
+      if (s.age > s.life){ puffs.splice(i, 1); continue; }
+      s.x += WIND * U * STEP;
+      s.y -= 2.5 * U * STEP;
+      s.r += s.gr * STEP;
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // 描画
+  // ---------------------------------------------------------------
+  const NK = pal.length * NB;
+  const SB = [], SL = new Int32Array(NK);
+  for (let i = 0; i < NK; i++) SB.push(new Float32Array(8192));
+  function ensure(k, need){
+    if (SL[k] + need > SB[k].length){
+      const nb = new Float32Array(Math.max(SB[k].length * 2, SL[k] + need));
+      nb.set(SB[k].subarray(0, SL[k]));
+      SB[k] = nb;
+    }
+  }
+  let trailCut = 0.045;
+
+  function renderGL(){
+    if (glLost) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, T.scene.fb);
+    gl.viewport(0, 0, T.scene.w, T.scene.h);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);   // 加算合成（2Dの 'lighter' と同じ）
+
+    // 煙（近くの花火の色で照らされる）
+    for (let i = 0; i < puffs.length; i++){
+      const s = puffs[i];
+      if (s.age <= 0) continue;
+      const q = 1 - s.age / s.life;
+      const dens = Math.min(1, s.age / 1.5) * q * Math.sqrt(Math.sqrt(q)) * s.d;
+      let L = 0.05, best = -1, bestI = 0;
+      for (let j = 0; j < lights.length; j++){
+        const l = lights[j];
+        const dx = s.x - l.x, dy = s.y - l.y;
+        const li = l.cur * Math.exp(-(dx * dx + dy * dy) * l.invR2);
+        L += li;
+        if (li > bestI){ bestI = li; best = l.c; }
+      }
+      const a = dens * Math.min(0.18, L * 0.14);
+      if (a < 0.005) continue;
+      spr(best >= 0 ? pal[best].uvSmoke : atlas.uvGray, s.x - s.r, s.y - s.r, s.r * 2, s.r * 2, a);
+    }
+
+    // 夜空がふわっと明るくなる
+    let sumL = 0;
+    for (let i = 0; i < lights.length; i++) sumL += lights[i].cur;
+    const norm = 1 / Math.max(1, sumL / 1.4);
+    const rr = BASE * 1.5;
+    for (let i = 0; i < lights.length; i++){
+      const l = lights[i];
+      const a = 0.09 * l.cur * norm;
+      if (a < 0.004) continue;
+      spr(pal[l.c].uvGlow, l.x - rr, l.y - rr, rr * 2, rr * 2, a);
+    }
+
+    // 尾と星の頭
+    const BIAS = 0.0125;
+    for (let i = 0; i < parts.length; i++){
+      const p = parts[i];
+      const t = p.age / p.life;
+      let a = t < 0.05 ? 0.55 + 9 * t : 1;
+      if (t > p.fs){ const f = 1 - (t - p.fs) / (1 - p.fs); a *= f * f; }
+
+      if (p.hn > 0){
+        const base = a * p.tb;
+        const n = p.hn, hl = p.hl, h = p.hist, pc = pal[p.c];
+        const wcss = pc.w * LW, hwD = wcss * 0.5 * DPR, ext = (hwD + 1) / DPR;
+        let px = p.x, py = p.y, idx = p.hi - 1;
+        if (idx < 0) idx += hl;
+        let pa = base;
+        for (let j = 0; j < n; j++){
+          const f = 1 - j / n;
+          if (base * f * (0.45 + 0.55 * f) < trailCut) break;
+          const qx = h[idx * 2], qy = h[idx * 2 + 1];
+          if (--idx < 0) idx += hl;
+          const f2 = 1 - (j + 0.5) / n;
+          const qa = base * f2 * (0.45 + 0.55 * f2);
+          seg(px, py, pa + BIAS, qx, qy, qa + BIAS, pc.rgb, hwD, ext);
+          px = qx; py = qy; pa = qa;
+        }
+      }
+
+      let ha = a * p.hb;
+      if (p.glit && t > 0.5 && Math.random() < 0.45) ha *= 0.08;
+      if (ha < 0.02) continue;
+      const r = p.size * HR * (t < 0.06 ? 1.3 : 1);
+      spr(pal[p.c].uvHead, p.x - r, p.y - r, r * 2, r * 2, ha > 1 ? 1 : ha);
+    }
+
+    // 開花の瞬間の閃光
+    for (let i = 0; i < lights.length; i++){
+      const l = lights[i];
+      const ci = 0.45 * Math.min(1, l.I) * Math.exp(-l.age / 0.05);
+      if (ci < 0.02) continue;
+      let r = l.R * 0.32;
+      spr(pal[l.c].uvHead, l.x - r, l.y - r, r * 2, r * 2, ci);
+      r = l.R * 0.1;
+      spr(pal[C.silver].uvHead, l.x - r, l.y - r, r * 2, r * 2, ci);
+    }
+
+    flushSprites();
+    flushLines();
+
+    // ブルーム（光のにじみ）
+    gl.disable(gl.BLEND);
+    down(T.scene, T.d1);
+    down(T.d1, T.g1);
+    down(T.g1, T.g2);
+
+    // 画面へ合成
+    quadPass(P.copy, T.scene.tex, null, u => gl.uniform1f(u.uA, 1));
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    quadPass(P.copy, T.g1.tex, null, u => gl.uniform1f(u.uA, 0.3));
+    quadPass(P.copy, T.g2.tex, null, u => gl.uniform1f(u.uA, 0.45));
+  }
+
+  function render(){
+    if (gl) renderGL(); else render2D();
+  }
+
+  function render2D(){
+    cx.setTransform(1, 0, 0, 1, 0, 0);
+    cx.globalCompositeOperation = 'source-over';
+    cx.globalAlpha = 1;
+    cx.clearRect(0, 0, cv.width, cv.height);
+    cx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    cx.globalCompositeOperation = 'lighter';
+
+    // 煙と夜空の明かり（低解像度レイヤーにまとめて描く）
+    const as = at.width / W;
+    atx.setTransform(1, 0, 0, 1, 0, 0);
+    atx.globalCompositeOperation = 'source-over';
+    atx.globalAlpha = 1;
+    atx.clearRect(0, 0, at.width, at.height);
+    atx.setTransform(as, 0, 0, as, 0, 0);
+    atx.globalCompositeOperation = 'lighter';
+    let atmo = false;
+
+    // 煙（近くの花火の色で照らされる）
+    for (let i = 0; i < puffs.length; i++){
+      const s = puffs[i];
+      if (s.age <= 0) continue;
+      const q = 1 - s.age / s.life;
+      const dens = Math.min(1, s.age / 1.5) * q * Math.sqrt(Math.sqrt(q)) * s.d;
+      let L = 0.05, best = -1, bestI = 0;
+      for (let j = 0; j < lights.length; j++){
+        const l = lights[j];
+        const dx = s.x - l.x, dy = s.y - l.y;
+        const li = l.cur * Math.exp(-(dx * dx + dy * dy) * l.invR2);
+        L += li;
+        if (li > bestI){ bestI = li; best = l.c; }
+      }
+      const a = dens * Math.min(0.18, L * 0.14);
+      if (a < 0.005) continue;
+      atx.globalAlpha = a;
+      const spr = best >= 0 ? pal[best].smoke : smokeGray;
+      atx.drawImage(spr, s.x - s.r, s.y - s.r, s.r * 2, s.r * 2);
+      atmo = true;
+    }
+
+    // 夜空がふわっと明るくなる（連発時は白飛びしないよう全体を抑える）
+    let sumL = 0;
+    for (let i = 0; i < lights.length; i++) sumL += lights[i].cur;
+    const norm = 1 / Math.max(1, sumL / 1.4);
+    const rr = BASE * 1.5;
+    for (let i = 0; i < lights.length; i++){
+      const l = lights[i];
+      const a = 0.09 * l.cur * norm;
+      if (a < 0.004) continue;
+      atx.globalAlpha = a;
+      atx.drawImage(pal[l.c].glow, l.x - rr, l.y - rr, rr * 2, rr * 2);
+      atmo = true;
+    }
+    if (atmo){
+      cx.globalAlpha = 1;
+      cx.drawImage(at, 0, 0, W, H);
+    }
+
+    // 尾：明るさごとにまとめて描く
+    for (let i = 0; i < parts.length; i++){
+      const p = parts[i];
+      const t = p.age / p.life;
+      let a = t < 0.05 ? 0.55 + 9 * t : 1;
+      if (t > p.fs){ const f = 1 - (t - p.fs) / (1 - p.fs); a *= f * f; }
+      p.a = a;
+      if (p.hn === 0) continue;
+      const base = a * p.tb;
+      let px = p.x, py = p.y;
+      const n = p.hn, hl = p.hl, h = p.hist, kb = p.c * NB;
+      let cur = -1, buf = null, hdr = 0, idx = p.hi - 1;
+      if (idx < 0) idx += hl;
+      for (let j = 0; j < n; j++){
+        const f = 1 - j / n;
+        const al = base * f * (0.45 + 0.55 * f);
+        if (al < trailCut) break;
+        const qx = h[idx * 2], qy = h[idx * 2 + 1];
+        if (--idx < 0) idx += hl;
+        let b = (al * NB) | 0; if (b >= NB) b = NB - 1;
+        const key = kb + b;
+        if (key !== cur){
+          if (cur >= 0) SL[cur] = hdr + 3 + buf[hdr] * 2 - 2;
+          ensure(key, 3 + (n - j) * 2);
+          buf = SB[key]; hdr = SL[key];
+          buf[hdr] = 1; buf[hdr + 1] = px; buf[hdr + 2] = py;
+          cur = key;
+        }
+        const c = buf[hdr];
+        buf[hdr + 1 + c * 2] = qx; buf[hdr + 2 + c * 2] = qy;
+        buf[hdr] = c + 1;
+        px = qx; py = qy;
+      }
+      if (cur >= 0) SL[cur] = hdr + 1 + buf[hdr] * 2;
+    }
+
+    cx.lineCap = 'butt';
+    cx.lineJoin = 'bevel';
+    for (let k = 0; k < NK; k++){
+      const len = SL[k];
+      if (!len) continue;
+      const buf = SB[k];
+      const pi = (k / NB) | 0, b = k % NB;
+      cx.globalAlpha = (b + 0.6) / NB;
+      cx.strokeStyle = pal[pi].css;
+      cx.lineWidth = pal[pi].w * LW;
+      cx.beginPath();
+      let i = 0;
+      while (i < len){
+        const c = buf[i];
+        cx.moveTo(buf[i + 1], buf[i + 2]);
+        for (let m = 1; m < c; m++) cx.lineTo(buf[i + 1 + m * 2], buf[i + 2 + m * 2]);
+        i += 1 + c * 2;
+      }
+      cx.stroke();
+      SL[k] = 0;
+    }
+
+    // 星の頭（光の粒）
+    for (let i = 0; i < parts.length; i++){
+      const p = parts[i];
+      const t = p.age / p.life;
+      let ha = p.a * p.hb;
+      if (p.glit && t > 0.5 && Math.random() < 0.45) ha *= 0.08;
+      if (ha < 0.02) continue;
+      const r = p.size * HR * (t < 0.06 ? 1.3 : 1);
+      cx.globalAlpha = ha > 1 ? 1 : ha;
+      cx.drawImage(pal[p.c].sprite, p.x - r, p.y - r, r * 2, r * 2);
+    }
+
+    // 開花の瞬間の閃光
+    for (let i = 0; i < lights.length; i++){
+      const l = lights[i];
+      const ci = 0.45 * Math.min(1, l.I) * Math.exp(-l.age / 0.05);
+      if (ci < 0.02) continue;
+      cx.globalAlpha = ci;
+      let r = l.R * 0.32;
+      cx.drawImage(pal[l.c].sprite, l.x - r, l.y - r, r * 2, r * 2);
+      r = l.R * 0.1;
+      cx.drawImage(pal[C.silver].sprite, l.x - r, l.y - r, r * 2, r * 2);
+    }
+
+    // ブルーム（カメラで撮ったような光のにじみ）
+    cx.setTransform(1, 0, 0, 1, 0, 0);
+    g1x.globalCompositeOperation = 'copy';
+    g1x.drawImage(cv, 0, 0, g1.width, g1.height);
+    g2x.globalCompositeOperation = 'copy';
+    g2x.drawImage(g1, 0, 0, g2.width, g2.height);
+    cx.globalCompositeOperation = 'lighter';
+    cx.globalAlpha = 0.3;
+    cx.drawImage(g1, 0, 0, cv.width, cv.height);
+    cx.globalAlpha = 0.45;
+    cx.drawImage(g2, 0, 0, cv.width, cv.height);
+    cx.globalAlpha = 1;
+  }
+
+  // ---------------------------------------------------------------
+  // ループ
+  // ---------------------------------------------------------------
+  let last = performance.now(), acc = 0, frameMs = 16.7;
+  function frame(now){
+    let dt = (now - last) / 1000;
+    last = now;
+    if (dt > 0.1) dt = 0.1;
+    acc += dt;
+    let n = 0;
+    while (acc >= STEP && n < 3){ step(); acc -= STEP; n++; }
+    if (n === 3) acc = 0;
+    render();
+
+    // 重い場面だけ、目立たない部分（細かい火の粉の数・尾の消えかけの端）を自動で間引く
+    const ms = dt * 1000;
+    if (ms > 0 && ms < 100) frameMs = frameMs * 0.92 + ms * 0.08;
+    if (frameMs > 22){ sparkCap = 350; trailCut = 0.08; }
+    else if (frameMs < 17.5){ sparkCap = 900; trailCut = 0.045; }
+    requestAnimationFrame(frame);
+  }
+
+  // タップで打ち上げ（タッチした高さで開く）
+  window.addEventListener('pointerdown', (e) => {
+    const p = [0, 1, 2, 3, 4, 5][(Math.random() * 6) | 0];
+    launchShell(e.clientX, Math.min(Math.max(e.clientY, H * 0.25), H * 0.65), p, 0.9);
+  });
+
+  requestAnimationFrame(frame);
+});
+</script>
+</body>
+</html>
